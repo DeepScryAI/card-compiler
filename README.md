@@ -64,6 +64,24 @@ dependency from its engine, wasm web-client, and CLI crates, and its
 original `scryfall.rs`/`scryfall_table.rs` are deleted (the ds-1zoywb
 move in the DeepScry repository).
 
+## Reading card text: `scripts/card_text.rs`
+
+A small command-line tool that pretty-prints the titles and rules text a
+published card skin carries, by catalog id (`UNIV#0/CARD#145`), by title
+search, or as a bulk dump (`text`, `tsv` or `jsonl`). It downloads the skin
+manifest the DeepScry browser loads, and the titles and bodies tables that
+manifest references, into a cache outside every repository
+(`~/.cache/deepscry-skin/cas/<cid>`), verifies each object against its
+content id, and only prints. It holds no card text itself, `dump` refuses an
+output path inside any git checkout, and its tests use invented fixtures.
+
+```sh
+rust-script scripts/card_text.rs show 145 CARD#146 UNIV#0/CARD#147
+rust-script scripts/card_text.rs search "some words" --in-text --limit 20
+rust-script scripts/card_text.rs dump --format jsonl --out ~/.cache/deepscry-skin/cards.jsonl
+rust-script --test scripts/card_text.rs
+```
+
 ## What's NOT here yet
 
 - **Distribution.** No tarballs, no release artifacts, no packaging. The
@@ -220,7 +238,8 @@ rust-script --test scripts/scan_scryfall_ip.rs
 ## Continuous integration
 
 Every push to `main` runs formatting, the dependency-free WebAssembly wire
-build, builder tests, strict Clippy, and the scanner's focused tests. The
+build, builder tests, strict Clippy, and the scanner's and card-text tool's focused
+tests. The
 scanner and compiler are therefore checked before CardScriptsMirror's nightly
 job is permitted to consume the moving `main` revision.
 
