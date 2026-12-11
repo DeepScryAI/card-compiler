@@ -27,10 +27,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[path = "lib/body_escape.rs"]
+mod body_escape;
 #[path = "../lib/scryfall_bulk.rs"]
 mod scryfall_bulk;
 #[path = "lib/token_genesis.rs"]
 mod token_genesis;
+
+use body_escape::{escape_body, unescape_body};
 
 const SKIN_KIND: &str = "body-skin";
 const SKIN_VERSION: &str = "1";
@@ -452,37 +456,6 @@ fn verify_body_catalog(bytes: &[u8], catalog: &CatalogSource) -> Result<usize> {
         bail!("body catalog has {rows} rows; header declares {declared_rows}");
     }
     Ok(rows)
-}
-
-fn escape_body(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\t' => escaped.push_str("\\t"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
-}
-
-fn unescape_body(value: &str) -> Result<String> {
-    let mut decoded = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            decoded.push(character);
-            continue;
-        }
-        match chars.next().context("body ends with an incomplete escape")? {
-            'n' => decoded.push('\n'),
-            't' => decoded.push('\t'),
-            '\\' => decoded.push('\\'),
-            other => bail!("body contains unsupported escape \\{other}"),
-        }
-    }
-    Ok(decoded)
 }
 
 fn check_body(value: &str) -> Result<()> {

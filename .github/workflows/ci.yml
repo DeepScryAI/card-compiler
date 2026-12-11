@@ -39,3 +39,5 @@ jobs:
           tool: rust-script
       - name: Scanner tests
         run: rust-script --test scripts/scan_scryfall_ip.rs
+      - name: Card-text tool tests
+        run: rust-script --test scripts/card_text.rs
