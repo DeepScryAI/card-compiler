@@ -8,37 +8,12 @@
 //! Scryfall, does not parse Scryfall dumps, and does not carry their
 //! metadata."
 //!
-//! # What changed in the move, and what deliberately did not
-//!
-//! The logic is a faithful port. Every failure mode, every message, and the
-//! on-disk contract are preserved, because a "move" that quietly changes
-//! behaviour is the hardest kind of regression to attribute later. Three
-//! things HAD to change, and only these three:
-//!
-//! 1. **The error type.** The original returned DeepScry's
-//!    `deepscry_core::MtgError`. This crate has no dependency on DeepScry
-//!    and must not acquire one — the dependency edge points this way, not
-//!    back. [`BulkFetchError`] carries the same three cases the original
-//!    used (`IoError`, a reqwest failure, and a catch-all message) and
-//!    formats the same strings.
-//! 2. **`tokio::fs` became `std::fs`.** The original mixed the two already
-//!    (the gzip path used `std::fs::File::create`). Using `std::fs`
-//!    throughout keeps `tokio` out of this crate's dependency list; the
-//!    only async left is `reqwest`'s, and the caller supplies the runtime.
-//!    These are one-shot offline build commands, not a server hot path.
-//! 3. **`log::info!` narration was kept**, which adds `log` to this
-//!    crate's `builder` feature. Dropping it would have been the cheaper
-//!    port and the wrong one: it is the only progress narration a human
-//!    running a multi-minute 556 MB download sees, and silently removing
-//!    it trades a visible operation for an invisible one.
-//!
-//! # The one approved `api.scryfall.com` fetch
-//!
-//! [`ensure_cache`] performs the only sanctioned `api.scryfall.com`
-//! request. It is an OFFLINE, on-demand build step — no scheduled trigger
-//! invokes it, and nothing in a running game or web server reaches it.
-//! Runtime image URLs are computed locally from an already-built table.
+//! The catalogue commands use the shared on-demand download store. This
+//! module decodes and stamps the resulting snapshot for local consumers.
 
+use crate::download::{self, CacheMode};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -51,7 +26,7 @@ use std::time::Duration;
 pub enum BulkFetchError {
     /// A local filesystem operation failed.
     Io(std::io::Error),
-    /// The HTTP request itself failed (DNS, TLS, connect, body read).
+    /// An HTTP request failed in a caller that constructed this error directly.
     Http(reqwest::Error),
     /// The response arrived but was not the shape we require, the cache is
     /// unusable, or a record failed to deserialize. Carries a message that
@@ -191,9 +166,6 @@ pub async fn ensure_cache(
     refresh: bool,
     max_cache_age: Option<Duration>,
 ) -> Result<Option<String>> {
-    let neterr = |ctx: &str, e: reqwest::Error| {
-        BulkFetchError::Protocol(format!("scryfall bulk fetch ({bulk_type}): {ctx}: {e}"))
-    };
     let cache_stale = || -> bool {
         let Some(max_age) = max_cache_age else { return false };
         let Ok(meta) = std::fs::metadata(bulk_cache) else {
@@ -204,24 +176,15 @@ pub async fn ensure_cache(
     };
 
     if refresh || !bulk_cache.exists() || cache_stale() {
-        if let Some(parent) = bulk_cache.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let client = reqwest::Client::builder()
-            .user_agent("deepscry/1.0 (https://deepscry.net; bulk-table builder)")
-            .build()
-            .map_err(|e| neterr("client build", e))?;
+        let parent = bulk_cache
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
         log::info!("Fetching Scryfall bulk-data metadata…");
-        let meta_bytes = client
-            .get("https://api.scryfall.com/bulk-data")
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| neterr("bulk-data meta GET", e))?
-            .bytes()
-            .await
-            .map_err(|e| neterr("bulk-data meta body", e))?;
-        let meta: serde_json::Value = serde_json::from_slice(&meta_bytes)
+        let endpoint = reqwest::Url::parse("https://api.scryfall.com/bulk-data").expect("valid bulk-data endpoint");
+        let meta = download::get(endpoint, "application/json", CacheMode::Refresh).await?;
+        let meta: serde_json::Value = serde_json::from_reader(File::open(meta)?)
             .map_err(|e| BulkFetchError::Protocol(format!("scryfall bulk fetch ({bulk_type}): meta JSON: {e}")))?;
         let entry = meta["data"]
             .as_array()
@@ -249,66 +212,50 @@ pub async fn ensure_cache(
             )));
         };
         let updated_at = entry["updated_at"].as_str().unwrap_or("?").to_string();
-        log::info!("Downloading {uri} (updated_at={updated_at}, jsonl_gz={is_jsonl_gz})…");
+        log::info!("Preparing {bulk_type} snapshot (updated_at={updated_at}, jsonl_gz={is_jsonl_gz})…");
         let accept = if is_jsonl_gz {
             "application/octet-stream"
         } else {
             "application/json"
         };
-        let bytes = client
-            .get(uri)
-            .header("Accept", accept)
-            .send()
-            .await
-            .map_err(|e| neterr("bulk download GET", e))?
-            .bytes()
-            .await
-            .map_err(|e| neterr("bulk download body", e))?;
-        if is_jsonl_gz {
-            // Stream-decompress the gzipped JSON-Lines payload straight to
-            // the cache file (never materialize a second full decompressed
-            // copy in memory beyond flate2's internal buffer) so the cache
-            // always holds plain, already-decompressed JSON Lines text —
-            // the same on-disk contract as the old plain-JSON-array format.
-            let mut decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes.as_ref()));
-            let mut out = std::fs::File::create(bulk_cache)?;
-            std::io::copy(&mut decoder, &mut out).map_err(|e| {
-                BulkFetchError::Protocol(format!(
-                    "scryfall bulk fetch ({bulk_type}): gunzip of jsonl_download_uri payload failed: {e}"
-                ))
-            })?;
+        let uri = reqwest::Url::parse(uri)
+            .map_err(|e| BulkFetchError::Protocol(format!("invalid Scryfall bulk download URL: {e}")))?;
+        let mode = if refresh { CacheMode::Refresh } else { CacheMode::Reuse };
+        let blob = download::get(uri, accept, mode).await?;
+        let mut input = File::open(&blob)?;
+        let mut out = tempfile::NamedTempFile::new_in(parent)?;
+        let cached_size = if is_jsonl_gz {
+            let mut decoder = flate2::read::GzDecoder::new(input);
+            io::copy(&mut decoder, out.as_file_mut()).map_err(|e| {
+                BulkFetchError::Protocol(format!("scryfall bulk fetch ({bulk_type}): gunzip failed: {e}"))
+            })?
         } else {
-            std::fs::write(bulk_cache, &bytes)?;
+            io::copy(&mut input, out.as_file_mut())?
+        };
+        if cached_size == 0 {
+            return Err(BulkFetchError::Protocol(format!(
+                "scryfall bulk fetch ({bulk_type}): decoded snapshot is empty"
+            )));
         }
+
         let sidecar = ScryfallBulkMeta {
             bulk_type: bulk_type.to_string(),
             updated_at: updated_at.clone(),
         };
-        std::fs::write(
-            bulk_meta_path(bulk_cache),
-            serde_json::to_string_pretty(&sidecar).expect("sidecar serializes"),
-        )?;
-        let cached_size = std::fs::metadata(bulk_cache).map(|m| m.len())?;
-        if cached_size == 0 {
-            // A prior format-drift once produced an empty card-lookup file
-            // and images silently vanished site-wide — never let an empty
-            // cache pass as success.
-            return Err(BulkFetchError::Protocol(format!(
-                "scryfall bulk fetch ({bulk_type}): downloaded {} bytes over the wire but the decoded cache at {} \
-                 is EMPTY (0 bytes) — refusing to treat this as success",
-                bytes.len(),
-                bulk_cache.display()
-            )));
+        let mut meta_out = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(meta_out.as_file_mut(), &sidecar).map_err(io::Error::other)?;
+        // A failed install must never leave new card data with old provenance.
+        let metadata = bulk_meta_path(bulk_cache);
+        match fs::remove_file(&metadata) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        out.persist(bulk_cache).map_err(|error| error.error)?;
+        meta_out.persist(metadata).map_err(|error| error.error)?;
         log::info!(
-            "Cached {:.1} MB ({} on the wire) to {}",
-            cached_size as f64 / 1e6,
-            if is_jsonl_gz {
-                format!("{:.1} MB gzip", bytes.len() as f64 / 1e6)
-            } else {
-                format!("{:.1} MB", bytes.len() as f64 / 1e6)
-            },
-            bulk_cache.display()
+            "Cached {:.1} MB of decoded Scryfall bulk data",
+            cached_size as f64 / 1e6
         );
         return Ok(Some(updated_at));
     }

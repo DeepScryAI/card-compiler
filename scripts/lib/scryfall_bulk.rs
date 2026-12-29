@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use cardskin::download::{get_blocking, CacheMode};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -7,7 +8,6 @@ use std::path::Path;
 use uuid::Uuid;
 
 const BULK_MANIFEST_URL: &str = "https://api.scryfall.com/bulk-data";
-const USER_AGENT: &str = "CardScriptsMirror/uuid-pipeline (https://github.com/DeepScryAI/CardScriptsMirror)";
 
 #[derive(Debug, Deserialize)]
 struct BulkManifest {
@@ -124,18 +124,12 @@ pub fn ensure_cache(cache: &Path, refresh: bool) -> Result<()> {
     fs::create_dir_all(parent).with_context(|| format!("create cache directory {}", parent.display()))?;
 
     eprintln!("Fetching Scryfall bulk-data manifest");
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .context("build Scryfall HTTP client")?;
-    let manifest: BulkManifest = client
-        .get(BULK_MANIFEST_URL)
-        .header("Accept", "application/json")
-        .send()
-        .context("fetch Scryfall bulk-data manifest")?
-        .error_for_status()
-        .context("Scryfall bulk-data manifest returned an error")?
-        .json()
+    let manifest_path = get_blocking(
+        &BULK_MANIFEST_URL.parse()?,
+        "application/json",
+        CacheMode::Refresh,
+    ).context("fetch Scryfall bulk-data manifest through the shared store")?;
+    let manifest: BulkManifest = serde_json::from_reader(File::open(manifest_path)?)
         .context("parse Scryfall bulk-data manifest")?;
     let entry = manifest
         .data
@@ -159,13 +153,11 @@ pub fn ensure_cache(cache: &Path, refresh: bool) -> Result<()> {
             "JSON array"
         }
     );
-    let mut response = client
-        .get(url)
-        .header("Accept", "application/octet-stream")
-        .send()
-        .context("download Scryfall default_cards snapshot")?
-        .error_for_status()
-        .context("Scryfall default_cards download returned an error")?;
+    let mode = if refresh { CacheMode::Refresh } else { CacheMode::Reuse };
+    let accept = if gzipped_json_lines { "application/octet-stream" } else { "application/json" };
+    let stored_path = get_blocking(&url.parse()?, accept, mode)
+        .context("fetch Scryfall default_cards through the shared store")?;
+    let mut response = File::open(stored_path)?;
     let temporary = cache.with_extension("download-part");
     let output = File::create(&temporary).with_context(|| format!("create {}", temporary.display()))?;
     let mut writer = BufWriter::new(output);
