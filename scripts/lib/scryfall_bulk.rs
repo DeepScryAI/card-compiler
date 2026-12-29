@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use cardskin::download::{get_blocking, CacheMode};
+use cardskin::download::{get_blocking, CacheMode, DownloadTool};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -115,7 +115,7 @@ impl ScryfallCard {
     }
 }
 
-pub fn ensure_cache(cache: &Path, refresh: bool) -> Result<()> {
+pub fn ensure_cache(tool: DownloadTool, cache: &Path, refresh: bool) -> Result<()> {
     if cache.is_file() && !refresh {
         eprintln!("Using cached Scryfall snapshot at {}", cache.display());
         return Ok(());
@@ -125,6 +125,7 @@ pub fn ensure_cache(cache: &Path, refresh: bool) -> Result<()> {
 
     eprintln!("Fetching Scryfall bulk-data manifest");
     let manifest_path = get_blocking(
+        tool,
         &BULK_MANIFEST_URL.parse()?,
         "application/json",
         CacheMode::Refresh,
@@ -155,7 +156,7 @@ pub fn ensure_cache(cache: &Path, refresh: bool) -> Result<()> {
     );
     let mode = if refresh { CacheMode::Refresh } else { CacheMode::Reuse };
     let accept = if gzipped_json_lines { "application/octet-stream" } else { "application/json" };
-    let stored_path = get_blocking(&url.parse()?, accept, mode)
+    let stored_path = get_blocking(tool, &url.parse()?, accept, mode)
         .context("fetch Scryfall default_cards through the shared store")?;
     let mut response = File::open(stored_path)?;
     let temporary = cache.with_extension("download-part");

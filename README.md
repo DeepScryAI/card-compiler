@@ -40,6 +40,11 @@ hold, an operator who has verified access can run `deepscry resume-card-download
 The client makes a single attempt with the generic program name
 `card-data-downloader/1.0`. A local cache hit is available during a hold.
 
+The store's `requests.jsonl` records the time in Unix milliseconds, calling
+tool, host and result. Count `request-started` rows for attempts. Later rows
+record the HTTP status or a transport error. Cache hits and refused queue
+entries have their own results. The log excludes request paths and card data.
+
 ## What's here
 
 The `cardskin` crate:

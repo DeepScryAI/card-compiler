@@ -133,7 +133,7 @@ fn main() -> Result<()> {
         );
     }
     let catalog = parse_catalog(&catalog_bytes)?;
-    scryfall_bulk::ensure_cache(&args.cache, args.refresh)?;
+    scryfall_bulk::ensure_cache(cardskin::download::DownloadTool::MakeArtpack, &args.cache, args.refresh)?;
 
     // Best candidate per Oracle identity.
     let wanted: std::collections::HashSet<Uuid> = catalog.values().copied().collect();

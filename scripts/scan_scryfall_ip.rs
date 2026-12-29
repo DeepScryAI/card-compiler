@@ -183,7 +183,7 @@ fn main() -> Result<()> {
     if args.local_exceptions.is_some() && args.target != ScanTarget::DeepScry {
         bail!("--local-exceptions is only valid with --target deepscry");
     }
-    scryfall_bulk::ensure_cache(&args.cache, args.refresh)?;
+    scryfall_bulk::ensure_cache(cardskin::download::DownloadTool::ScanScryfallIp, &args.cache, args.refresh)?;
     let scryfall_cache_sha256 = title_vocabulary::file_sha256(&args.cache)?;
     let (allowlist, scoped_rules) = scoped_ip_policy::load(&args.allowlist, "global allowlist")?;
     let local_exceptions = args

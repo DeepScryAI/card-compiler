@@ -64,7 +64,7 @@ struct CardSkinEntry {
 fn main() -> Result<()> {
     let args = Args::parse();
     validate_output_path(&args.output)?;
-    scryfall_bulk::ensure_cache(&args.cache, args.refresh)?;
+    scryfall_bulk::ensure_cache(cardskin::download::DownloadTool::ExtractCardSkin, &args.cache, args.refresh)?;
 
     let catalog = load_catalog(&args.catalog)?;
     let mut by_oracle_id = BTreeMap::new();

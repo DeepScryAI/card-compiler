@@ -131,7 +131,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    scryfall_bulk::ensure_cache(&args.cache, args.refresh)?;
+    scryfall_bulk::ensure_cache(cardskin::download::DownloadTool::GenerateTitleCatalog, &args.cache, args.refresh)?;
     let resolutions = load_resolutions(&args.resolutions)?;
     let mut titles = load_titles(&args.cache, &catalog, &resolutions)?;
     load_token_titles(&catalog, args.token_source.as_deref(), &mut titles)?;
