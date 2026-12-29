@@ -11,7 +11,7 @@
 //! The catalogue commands use the shared on-demand download store. This
 //! module decodes and stamps the resulting snapshot for local consumers.
 
-use crate::download::{self, CacheMode};
+use crate::download::{self, CacheMode, DownloadTool};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -155,12 +155,10 @@ pub fn parse_bulk_records<T: serde::de::DeserializeOwned>(bulk_type: &str, data:
 /// how loud to be about that, and both the catalog and legality builders
 /// treat it as a hard error.
 ///
-/// ── THE ONE APPROVED `api.scryfall.com` FETCH ──────────────────────────
-/// This is the sole sanctioned `api.scryfall.com` request. It is an
-/// offline, on-demand build step; the bulk-list endpoint exists only on
-/// `api.scryfall.com`, and there is no stable direct URL to use instead.
-/// Nothing at runtime reaches this code.
+/// The catalogue tools use the shared downloader for the bulk list and
+/// the selected snapshot.
 pub async fn ensure_cache(
+    tool: DownloadTool,
     bulk_type: &str,
     bulk_cache: &Path,
     refresh: bool,
@@ -183,7 +181,7 @@ pub async fn ensure_cache(
         fs::create_dir_all(parent)?;
         log::info!("Fetching Scryfall bulk-data metadata…");
         let endpoint = reqwest::Url::parse("https://api.scryfall.com/bulk-data").expect("valid bulk-data endpoint");
-        let meta = download::get(endpoint, "application/json", CacheMode::Refresh).await?;
+        let meta = download::get(tool, endpoint, "application/json", CacheMode::Refresh).await?;
         let meta: serde_json::Value = serde_json::from_reader(File::open(meta)?)
             .map_err(|e| BulkFetchError::Protocol(format!("scryfall bulk fetch ({bulk_type}): meta JSON: {e}")))?;
         let entry = meta["data"]
@@ -221,7 +219,7 @@ pub async fn ensure_cache(
         let uri = reqwest::Url::parse(uri)
             .map_err(|e| BulkFetchError::Protocol(format!("invalid Scryfall bulk download URL: {e}")))?;
         let mode = if refresh { CacheMode::Refresh } else { CacheMode::Reuse };
-        let blob = download::get(uri, accept, mode).await?;
+        let blob = download::get(tool, uri, accept, mode).await?;
         let mut input = File::open(&blob)?;
         let mut out = tempfile::NamedTempFile::new_in(parent)?;
         let cached_size = if is_jsonl_gz {

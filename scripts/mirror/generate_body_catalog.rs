@@ -103,7 +103,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    scryfall_bulk::ensure_cache(&args.cache, args.refresh)?;
+    scryfall_bulk::ensure_cache(cardskin::download::DownloadTool::GenerateBodyCatalog, &args.cache, args.refresh)?;
     let (bodies, coverage) = load_bodies(&args.cache, &catalog, args.token_source.as_deref())?;
     let document = render_body_catalog(&catalog, &bodies)?;
     verify_body_catalog(&document, &catalog)?;

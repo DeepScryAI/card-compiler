@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
@@ -26,6 +27,44 @@ pub enum CacheMode {
     Offline,
 }
 
+/// The calling command recorded in the request log.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadTool {
+    BuildCardCatalog,
+    BuildCardLegalities,
+    ExtractCardSkin,
+    FetchScryfallSetList,
+    GenerateBodyCatalog,
+    GenerateTitleCatalog,
+    MakeArtpack,
+    ScanScryfallIp,
+    StageSkinPreviews,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "result", rename_all = "kebab-case")]
+enum DownloadResult {
+    CacheHit,
+    OfflineMiss,
+    Paused,
+    RequestStarted,
+    ConnectionRefused,
+    ConnectionError,
+    Timeout,
+    TransportError,
+    HttpStatus { status: u16 },
+}
+
+#[derive(Serialize)]
+struct DownloadEvent<'a> {
+    time_unix_ms: u64,
+    tool: DownloadTool,
+    host: &'a str,
+    #[serde(flatten)]
+    result: DownloadResult,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct QueueState {
     next_request_ms: u64,
@@ -39,15 +78,27 @@ enum Pause {
 }
 
 /// Retrieve a verified local file without blocking the caller's async runtime.
-pub async fn get(url: Url, accept: &'static str, mode: CacheMode) -> io::Result<PathBuf> {
-    tokio::task::spawn_blocking(move || get_blocking(&url, accept, mode))
+pub async fn get(tool: DownloadTool, url: Url, accept: &'static str, mode: CacheMode) -> io::Result<PathBuf> {
+    tokio::task::spawn_blocking(move || get_blocking(tool, &url, accept, mode))
         .await
         .map_err(io::Error::other)?
 }
 
 /// The same machine-wide download path for standalone synchronous tools.
-pub fn get_blocking(url: &Url, accept: &str, mode: CacheMode) -> io::Result<PathBuf> {
-    download(&store_root()?, url, accept, mode)
+pub fn get_blocking(tool: DownloadTool, url: &Url, accept: &str, mode: CacheMode) -> io::Result<PathBuf> {
+    download(&store_root()?, tool, url, accept, mode)
+}
+
+/// Refresh the public set list for the release-date importer.
+pub async fn get_set_list() -> io::Result<PathBuf> {
+    let url = Url::parse("https://api.scryfall.com/sets").expect("valid Scryfall sets endpoint");
+    get(
+        DownloadTool::FetchScryfallSetList,
+        url,
+        "application/json",
+        CacheMode::Refresh,
+    )
+    .await
 }
 
 /// Clear an indefinite refusal after an operator confirms access is restored.
@@ -105,7 +156,7 @@ fn url_allowed(url: &Url) -> bool {
         })
 }
 
-fn download(root: &Path, url: &Url, accept: &str, mode: CacheMode) -> io::Result<PathBuf> {
+fn download(root: &Path, tool: DownloadTool, url: &Url, accept: &str, mode: CacheMode) -> io::Result<PathBuf> {
     if !url_allowed(url) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -113,15 +164,23 @@ fn download(root: &Path, url: &Url, accept: &str, mode: CacheMode) -> io::Result
         ));
     }
     let _lock = lock_store(root)?;
+    let mut log = File::options()
+        .create(true)
+        .append(true)
+        .open(root.join("requests.jsonl"))?;
+    let host = url.host_str().expect("validated download URL has a host");
+    let mut record = |result| record_event(&mut log, tool, host, result);
     let url_dir = root.join("urls");
     let content_dir = root.join("objects");
     let url_key = hex_digest(&Sha256::digest(url.as_str().as_bytes()));
     let url_entry = url_dir.join(format!("{url_key}.json"));
     if mode != CacheMode::Refresh {
         if let Some(path) = cached_object(&url_entry, &content_dir)? {
+            record(DownloadResult::CacheHit)?;
             return Ok(path);
         }
         if mode == CacheMode::Offline {
+            record(DownloadResult::OfflineMiss)?;
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "URL is absent from the verified download store",
@@ -142,11 +201,15 @@ fn download(root: &Path, url: &Url, accept: &str, mode: CacheMode) -> io::Result
         .build()
         .map_err(http_error)?;
     let mut state: QueueState = read_json(&state_path)?.unwrap_or_default();
-    wait_for_slot(&state)?;
+    if let Err(error) = wait_for_slot(&state) {
+        record(DownloadResult::Paused)?;
+        return Err(error);
+    }
     // Reserve the slot on disk before sending, including if this process dies.
     state.next_request_ms = unix_ms(SystemTime::now())?.saturating_add(REQUEST_INTERVAL_MS);
     state.paused = None;
     write_json(&state_path, &state)?;
+    record(DownloadResult::RequestStarted)?;
     let response = client.get(url.clone()).header(ACCEPT, accept).send();
     let mut response = match response {
         Ok(response) => response,
@@ -155,6 +218,7 @@ fn download(root: &Path, url: &Url, accept: &str, mode: CacheMode) -> io::Result
                 state.paused = Some(Pause::UntilOperatorResumes);
                 write_json(&state_path, &state)?;
             }
+            record(transport_result(&error))?;
             return Err(http_error(error));
         }
     };
@@ -171,6 +235,9 @@ fn download(root: &Path, url: &Url, accept: &str, mode: CacheMode) -> io::Result
         state.paused = Some(pause.unwrap_or(Pause::UntilOperatorResumes));
     }
     write_json(&state_path, &state)?;
+    record(DownloadResult::HttpStatus {
+        status: status.as_u16(),
+    })?;
     if !status.is_success() {
         return Err(io::Error::other(format!("Scryfall returned HTTP {status}")));
     }
@@ -184,6 +251,38 @@ fn download(root: &Path, url: &Url, accept: &str, mode: CacheMode) -> io::Result
     }
     write_json(&url_entry, &digest)?;
     Ok(path)
+}
+
+fn record_event(log: &mut File, tool: DownloadTool, host: &str, result: DownloadResult) -> io::Result<()> {
+    let event = DownloadEvent {
+        time_unix_ms: unix_ms(SystemTime::now())?,
+        tool,
+        host,
+        result,
+    };
+    serde_json::to_writer(&mut *log, &event).map_err(io::Error::other)?;
+    log.write_all(b"\n")?;
+    log.sync_data()
+}
+
+fn transport_result(error: &reqwest::Error) -> DownloadResult {
+    if error.is_timeout() {
+        return DownloadResult::Timeout;
+    }
+    if !error.is_connect() {
+        return DownloadResult::TransportError;
+    }
+    let mut cause = std::error::Error::source(error);
+    while let Some(current) = cause {
+        if current
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+        {
+            return DownloadResult::ConnectionRefused;
+        }
+        cause = current.source();
+    }
+    DownloadResult::ConnectionError
 }
 
 fn refusal(status: StatusCode) -> bool {
@@ -359,8 +458,24 @@ mod tests {
         let first_url = base.join("one").unwrap();
         let second_url = base.join("two").unwrap();
         let (first, second) = thread::scope(|threads| {
-            let first = threads.spawn(|| download(root.path(), &first_url, "image/*", CacheMode::Reuse));
-            let second = threads.spawn(|| download(root.path(), &second_url, "image/*", CacheMode::Reuse));
+            let first = threads.spawn(|| {
+                download(
+                    root.path(),
+                    DownloadTool::MakeArtpack,
+                    &first_url,
+                    "image/*",
+                    CacheMode::Reuse,
+                )
+            });
+            let second = threads.spawn(|| {
+                download(
+                    root.path(),
+                    DownloadTool::BuildCardCatalog,
+                    &second_url,
+                    "image/*",
+                    CacheMode::Reuse,
+                )
+            });
             (first.join().unwrap().unwrap(), second.join().unwrap().unwrap())
         });
         let requests = server.join().unwrap();
@@ -371,14 +486,46 @@ mod tests {
         }));
         assert_eq!(first, second, "identical bytes have one disk object");
         assert_eq!(
-            download(root.path(), &first_url, "image/*", CacheMode::Reuse).unwrap(),
+            download(
+                root.path(),
+                DownloadTool::MakeArtpack,
+                &first_url,
+                "image/*",
+                CacheMode::Reuse
+            )
+            .unwrap(),
             first,
         );
         fs::write(&first, b"changed").unwrap();
-        assert!(download(root.path(), &first_url, "image/*", CacheMode::Offline)
-            .unwrap_err()
-            .to_string()
-            .contains("content hash mismatch"));
+        assert!(download(
+            root.path(),
+            DownloadTool::MakeArtpack,
+            &first_url,
+            "image/*",
+            CacheMode::Offline
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("content hash mismatch"));
+        let log = fs::read_to_string(root.path().join("requests.jsonl")).unwrap();
+        let events: Vec<serde_json::Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let attempts: Vec<_> = events
+            .iter()
+            .filter(|event| event["result"] == "request-started")
+            .collect();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().any(|event| event["tool"] == "make-artpack"));
+        assert!(attempts.iter().any(|event| event["tool"] == "build-card-catalog"));
+        assert!(events.iter().any(|event| event["result"] == "cache-hit"));
+        assert!(events.iter().all(|event| {
+            event["time_unix_ms"].is_u64()
+                && event["host"] == "127.0.0.1"
+                && event
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "time_unix_ms" | "tool" | "host" | "result" | "status"))
+        }));
     }
 
     #[test]
@@ -387,16 +534,28 @@ mod tests {
         let (base, server) = serve(vec![
             "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         ]);
-        assert!(download(root.path(), &base, "image/*", CacheMode::Reuse)
-            .unwrap_err()
-            .to_string()
-            .contains("429"));
+        assert!(download(
+            root.path(),
+            DownloadTool::MakeArtpack,
+            &base,
+            "image/*",
+            CacheMode::Reuse
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("429"));
         assert_eq!(server.join().unwrap().len(), 1);
         let other = base.join("another").unwrap();
-        assert!(download(root.path(), &other, "application/json", CacheMode::Reuse)
-            .unwrap_err()
-            .to_string()
-            .contains("Retry-After"));
+        assert!(download(
+            root.path(),
+            DownloadTool::MakeArtpack,
+            &other,
+            "application/json",
+            CacheMode::Reuse
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Retry-After"));
     }
 
     #[test]
@@ -405,11 +564,24 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         drop(listener);
-        assert!(download(root.path(), &url, "image/*", CacheMode::Reuse).is_err());
-        assert!(download(root.path(), &url, "image/*", CacheMode::Reuse)
-            .unwrap_err()
-            .to_string()
-            .contains("operator confirmation"));
+        assert!(download(
+            root.path(),
+            DownloadTool::MakeArtpack,
+            &url,
+            "image/*",
+            CacheMode::Reuse
+        )
+        .is_err());
+        assert!(download(
+            root.path(),
+            DownloadTool::MakeArtpack,
+            &url,
+            "image/*",
+            CacheMode::Reuse
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("operator confirmation"));
     }
 
     #[test]
