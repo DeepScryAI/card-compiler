@@ -37,6 +37,7 @@ pub enum DownloadTool {
     FetchScryfallSetList,
     GenerateBodyCatalog,
     GenerateTitleCatalog,
+    GenerateUuidTrie,
     MakeArtpack,
     ScanScryfallIp,
     StageSkinPreviews,
