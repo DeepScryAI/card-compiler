@@ -6,9 +6,9 @@
 //! [dependencies]
 //! aho-corasick = "1.1.3"
 //! anyhow = "1.0.99"
+//! cardskin = { path = "..", features = ["builder"] }
 //! clap = { version = "4.5.45", features = ["derive"] }
 //! flate2 = "1.1.2"
-//! reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 //! serde = { version = "1.0.219", features = ["derive"] }
 //! serde_json = "1.0.143"
 //! sha2 = "0.10.9"

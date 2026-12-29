@@ -26,6 +26,20 @@ not a description. Anyone contributing here must keep it true:
   `ai_docs/transient/SCRYFALL_CRATE_PLAN_20260819.md` in the DeepScry
   repository, section 6).
 
+## Deliberate downloads
+
+Catalogue tools use one on-machine queue and cache. The store is under
+`/var/tmp/card-data-downloader` on Unix and `%ProgramData%\card-data-downloader`
+on Windows. Tool invocations share the same store path. The lock admits one
+request at a time, with a one-second wait after a response. A URL index points
+to content objects by their SHA-256 digest, and reads verify that digest.
+
+An access refusal stops later requests. If the server supplies Retry-After,
+the next deliberate invocation can proceed after that time. For an indefinite
+hold, an operator who has verified access can run `deepscry resume-card-downloads`.
+The client makes a single attempt with the generic program name
+`card-data-downloader/1.0`. A local cache hit is available during a hold.
+
 ## What's here
 
 The `cardskin` crate:
@@ -43,13 +57,10 @@ The `cardskin` crate:
   that turns raw Scryfall `unique_artwork` bulk-data records into the
   entries `wire::encode_card_lookup` serializes. Needs `serde` to
   deserialize Scryfall's JSON record shape.
-- **`bulk_fetch`** (behind `builder`) — the Scryfall bulk-data
-  download/cache helper, moved here from DeepScry's CLI so that DeepScry's
-  own source no longer contains an `api.scryfall.com` request or a
-  Scryfall bulk-record parser. Its `ensure_cache` is the ONE sanctioned
-  `api.scryfall.com` fetch: an offline, on-demand build step, never a
-  runtime call. See the module's own doc comment for the move provenance
-  and the three deliberate deviations from the original.
+- **`bulk_fetch`** (behind `builder`) installs and parses the bulk snapshot
+  used by the catalogue tools.
+- **`download`** (behind `builder`) handles the shared queue, cache and
+  pause state for explicit downloads.
 
 Both `wire.rs` and `builder.rs` were moved from DeepScry's
 `src/engine/src/scryfall.rs` and `src/engine/src/scryfall_table.rs`

@@ -29,11 +29,8 @@
 //! OFF by default so a wire-only consumer (e.g. the wasm client, which
 //! only ever decodes an already-built table) pulls nothing extra.
 //!
-//! `bulk_fetch` (also behind `builder`) is the Scryfall bulk-data
-//! download/cache helper; its `ensure_cache` performs the one sanctioned
-//! `api.scryfall.com` request — an offline, on-demand build step, never
-//! a runtime call. See `bulk_fetch.rs`'s own doc comment for the move
-//! provenance.
+//! `bulk_fetch` (also behind `builder`) installs and parses catalogue snapshots.
+//! Explicit downloads go through the machine-wide store in `download`.
 
 pub mod wire;
 
@@ -42,6 +39,9 @@ pub mod builder;
 
 #[cfg(feature = "builder")]
 pub mod bulk_fetch;
+
+#[cfg(feature = "builder")]
+pub mod download;
 
 // Re-exported at the crate root so a consumer writes `cardskin::CdnSize`
 // rather than `cardskin::wire::CdnSize` — matches the call-site shapes in
